@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>PAZ Part Compare (Online)</title>
+  <style>
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial; margin:0; background:#0b1220; color:#e8eefc;}
+    .wrap{max-width:980px; margin:0 auto; padding:24px;}
+    .card{background:#121b2e; border:1px solid #223154; border-radius:14px; padding:18px; margin:14px 0;}
+    h1{margin:0 0 8px; font-size:22px;}
+    .row{display:flex; gap:12px; flex-wrap:wrap;}
+    .row > *{flex:1; min-width:240px;}
+    label{display:block; font-size:13px; opacity:.9; margin:10px 0 6px;}
+    input[type="file"], input[type="text"]{
+      width:100%; padding:10px 12px; border-radius:10px; border:1px solid #2a3a63;
+      background:#0f1730; color:#e8eefc;
+    }
+    .btn{
+      display:inline-flex; align-items:center; justify-content:center;
+      padding:11px 14px; border-radius:12px; border:1px solid #2a3a63;
+      background:#1a2a52; color:#e8eefc; cursor:pointer; font-weight:600;
+    }
+    .btn:disabled{opacity:.5; cursor:not-allowed;}
+    .pill{display:inline-block; padding:6px 10px; border-radius:999px; border:1px solid #2a3a63; background:#0f1730; font-size:12px;}
+    .muted{opacity:.8; font-size:13px; line-height:1.35;}
+    .log{white-space:pre-wrap; font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      background:#0a1020; border:1px solid #223154; border-radius:12px; padding:12px; min-height:92px;}
+    .chk{display:flex; gap:8px; align-items:center; margin-top:10px;}
+    a{color:#9cc2ff;}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>PAZ Part Compare (GitHub Pages)</h1>
+      <div class="muted">
+        Dosyalar tarayıcı içinde işlenir. İstersen bunu “tamamen local” çalışacak şekilde de kurarız (dosyalar sunucuya gitmez).
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <div>
+          <label>PAZ CAP LIST.xlsx (Referans)</label>
+          <input id="pazFile" type="file" accept=".xlsx,.xlsm,.xltx,.xltm" />
+          <div class="muted" style="margin-top:8px;">
+            A sütunu: Part Number, B sütunu: Description varsayımıyla çalışır.
+          </div>
+        </div>
+        <div>
+          <label>Yeni Dosya (Karşılaştırılacak)</label>
+          <input id="newFile" type="file" accept=".xlsx,.xlsm,.xltx,.xltm" />
+        </div>
+      </div>
+
+      <div class="row">
+        <div>
+          <label>Keyword filtresi (opsiyonel)</label>
+          <input id="keyword" type="text" placeholder="Örn: BOLT / CAP / 123-456" />
+        </div>
+        <div>
+          <label>Seçenekler</label>
+          <div class="chk">
+            <input id="onlyMismatch" type="checkbox" />
+            <span>Sadece mismatch (Description farklı)</span>
+          </div>
+          <div class="chk">
+            <input id="includeOnlySheets" type="checkbox" checked />
+            <span>ONLY_PAZ ve ONLY_NEW sayfalarını ekle</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="row" style="align-items:end;">
+        <div>
+          <button id="runBtn" class="btn" disabled>Karşılaştır ve Excel İndir</button>
+          <span id="status" class="pill" style="margin-left:10px;">Bekliyor</span>
+        </div>
+        <div class="muted" style="text-align:right;">
+          GitHub Pages statik olduğu için işlem tarayıcıda yapılır.
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="muted" style="margin-bottom:8px;">Log</div>
+      <div id="log" class="log"></div>
+    </div>
+
+    <div class="muted">
+      Not: Çok büyük dosyalarda (örn. 200k+ satır) tarayıcı yavaşlayabilir. Gerekirse “server-side” versiyona geçeriz.
+    </div>
+  </div>
+
+  <!-- SheetJS (xlsx) -->
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+
+  <script>
+    const pazFile = document.getElementById("pazFile");
+    const newFile = document.getElementById("newFile");
+    const runBtn = document.getElementById("runBtn");
+    const statusEl = document.getElementById("status");
+    const logEl = document.getElementById("log");
+    const keywordEl = document.getElementById("keyword");
+    const onlyMismatchEl = document.getElementById("onlyMismatch");
+    const includeOnlySheetsEl = document.getElementById("includeOnlySheets");
+
+    function log(msg){
+      logEl.textContent += msg + "\n";
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+    function setStatus(s){ statusEl.textContent = s; }
+
+    function enableIfReady(){
+      runBtn.disabled = !(pazFile.files.length && newFile.files.length);
+    }
+    pazFile.addEventListener("change", enableIfReady);
+    newFile.addEventListener("change", enableIfReady);
+
+    function readWorkbook(file){
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = (e) => {
+          try{
+            const data = new Uint8Array(e.target.result);
+            const wb = XLSX.read(data, {type:"array"});
+            resolve(wb);
+          }catch(err){ reject(err); }
+        };
+        reader.onerror = reject;
+        reader.readAsArrayBuffer(file);
+      });
+    }
+
+    // Varsayım: A=Part Number, B=Description
+    function buildMapFromSheet(ws){
+      const rows = XLSX.utils.sheet_to_json(ws, {header:1, defval:""});
+      const map = new Map();
+      for(let i=1;i<rows.length;i++){ // başlık satırını atla
+        const part = String(rows[i][0] ?? "").trim();
+        if(!part) continue;
+        const desc = String(rows[i][1] ?? "").trim();
+        // aynı part tekrar ederse boş olmayan desc'i tercih et
+        if(!map.has(part) || (String(map.get(part)).trim()==="" && desc!=="")){
+          map.set(part, desc);
+        }
+      }
+      return map;
+    }
+
+    function norm(s){
+      return String(s ?? "").trim().replace(/\s+/g," ").toLowerCase();
+    }
+
+    function downloadWorkbook(wb, filename){
+      const out = XLSX.write(wb, {bookType:"xlsx", type:"array"});
+      const blob = new Blob([out], {type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"});
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(()=>URL.revokeObjectURL(a.href), 1000);
+    }
+
+    runBtn.addEventListener("click", async () => {
+      try{
+        setStatus("Çalışıyor...");
+        runBtn.disabled = true;
+        logEl.textContent = "";
+        log("Dosyalar okunuyor...");
+
+        const pazWb = await readWorkbook(pazFile.files[0]);
+        const newWb = await readWorkbook(newFile.files[0]);
+
+        const pazWs = pazWb.Sheets[pazWb.SheetNames[0]];
+        const newWs = newWb.Sheets[newWb.SheetNames[0]];
+
+        const pazMap = buildMapFromSheet(pazWs);
+        const newMap = buildMapFromSheet(newWs);
+
+        log(`PAZ kayıt: ${pazMap.size}`);
+        log(`Yeni dosya kayıt: ${newMap.size}`);
+
+        const common = [];
+        for(const part of pazMap.keys()){
+          if(newMap.has(part)) common.push(part);
+        }
+        common.sort();
+
+        const keyword = keywordEl.value.trim().toLowerCase();
+        let filtered = common;
+
+        if(keyword){
+          filtered = common.filter(p => {
+            return p.toLowerCase().includes(keyword)
+              || norm(pazMap.get(p)).includes(keyword)
+              || norm(newMap.get(p)).includes(keyword);
+          });
+          log(`Keyword filtre: "${keyword}" -> ${filtered.length} kayıt`);
+        } else {
+          log(`Ortak kayıt: ${filtered.length}`);
+        }
+
+        const onlyMismatch = onlyMismatchEl.checked;
+        const includeOnly = includeOnlySheetsEl.checked;
+
+        // COMMON sheet
+        const commonRows = [["Part Number","Description (PAZ)","Description (NEW)","Mismatch?"]];
+        let mismatchCount = 0;
+
+        for(const p of filtered){
+          const d1 = pazMap.get(p) || "";
+          const d2 = newMap.get(p) || "";
+          const mis = (norm(d1) !== norm(d2)) ? "YES" : "NO";
+          if(mis === "YES") mismatchCount++;
+          if(onlyMismatch && mis !== "YES") continue;
+          commonRows.push([p, d1, d2, mis]);
+        }
+
+        log(`Mismatch: ${mismatchCount}`);
+        if(onlyMismatch) log(`Sadece mismatch çıktısı: ${commonRows.length-1} satır`);
+
+        const outWb = XLSX.utils.book_new();
+        const outCommon = XLSX.utils.aoa_to_sheet(commonRows);
+        outCommon["!freeze"] = {xSplit:0, ySplit:1}; // bazı viewer’larda çalışır
+        XLSX.utils.book_append_sheet(outWb, outCommon, "COMMON");
+
+        if(includeOnly){
+          // ONLY_PAZ
+          const onlyPaz = [["Part Number","Description (PAZ)"]];
+          for(const p of pazMap.keys()){
+            if(!newMap.has(p)) onlyPaz.push([p, pazMap.get(p) || ""]);
+          }
+          XLSX.utils.book_append_sheet(outWb, XLSX.utils.aoa_to_sheet(onlyPaz), "ONLY_PAZ");
+
+          // ONLY_NEW
+          const onlyNew = [["Part Number","Description (NEW)"]];
+          for(const p of newMap.keys()){
+            if(!pazMap.has(p)) onlyNew.push([p, newMap.get(p) || ""]);
+          }
+          XLSX.utils.book_append_sheet(outWb, XLSX.utils.aoa_to_sheet(onlyNew), "ONLY_NEW");
+        }
+
+        const ts = new Date().toISOString().slice(0,16).replace(/[:T]/g,"-");
+        const fname = `COMPARE_RESULT_${ts}.xlsx`;
+        downloadWorkbook(outWb, fname);
+
+        setStatus("Bitti ✅");
+        log(`İndirildi: ${fname}`);
+      }catch(e){
+        console.error(e);
+        setStatus("Hata");
+        log("HATA: " + (e?.message || e));
+        alert("Hata oluştu: " + (e?.message || e));
+      }finally{
+        runBtn.disabled = !(pazFile.files.length && newFile.files.length);
+      }
+    });
+  </script>
+</body>
+</html>
